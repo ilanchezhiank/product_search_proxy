@@ -11,15 +11,11 @@
  * Learn more at https://developers.cloudflare.com/workers/
  */
 
-// export default {
-// 	async fetch(request, env, ctx): Promise<Response> {
-// 		return new Response("Hello World!");
-// 	},
-// } satisfies ExportedHandler<Env>;
-
 export interface Env {
   GEMINI_API_KEY: string;
   APP_CLIENT_TOKEN: string;
+  SERPAPI_KEY: string;
+  GEMINI_MODEL?: string;
 }
 
 interface SearchRequestBody {
@@ -45,8 +41,19 @@ interface ProductSearchResponse {
   searchSuggestionsHTML: string | null;
 }
 
-const GEMINI_MODEL = "gemini-3.6-flash";
-// const GEMINI_MODEL = "gemini-flash-latest";
+interface ExternalSearchSnippet {
+  title: string;
+  url: string;
+  content: string;
+}
+
+interface SerpApiOrganicResult {
+  title?: string;
+  link?: string;
+  snippet?: string;
+}
+
+const DEFAULT_GEMINI_MODEL = "gemini-3.6-flash";
 const CACHE_TTL_SECONDS = 60 * 60 * 6;
 
 export default {
@@ -66,6 +73,10 @@ export default {
 
     if (!env.GEMINI_API_KEY) {
       return jsonResponse({ error: "Missing GEMINI_API_KEY secret." }, 500);
+    }
+
+    if (!env.SERPAPI_KEY) {
+      return jsonResponse({ error: "Missing SERPAPI_KEY secret." }, 500);
     }
 
     let body: SearchRequestBody;
@@ -108,11 +119,18 @@ export default {
     }
 
     try {
+      const model = env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+      const snippets = await fetchWebSearchSnippets(
+        { product, location, maxBudget },
+        env.SERPAPI_KEY
+      );
       const result = await searchAndFilterWithGemini(
         env.GEMINI_API_KEY,
+        model,
         product,
         location,
-        maxBudget
+        maxBudget,
+        snippets
       );
 
       const res = jsonResponse(result, 200, {
@@ -129,13 +147,60 @@ export default {
   },
 };
 
+async function fetchWebSearchSnippets(
+  query: SearchRequestBody,
+  apiKey: string
+): Promise<ExternalSearchSnippet[]> {
+  if (!apiKey) {
+    throw new Error("Missing SERPAPI_KEY secret");
+  }
+
+  const budgetPart = query.maxBudget != null ? ` under ${query.maxBudget}` : "";
+  const searchQuery = `${query.product}${budgetPart} price availability buy in ${query.location}`;
+
+  const url = new URL("https://serpapi.com/search");
+  url.searchParams.set("engine", "google");
+  url.searchParams.set("q", searchQuery);
+  url.searchParams.set("location", query.location);
+  url.searchParams.set("num", "6");
+  url.searchParams.set("api_key", apiKey);
+
+  const response = await fetch(url.toString(), {
+    method: "GET",
+    headers: {
+      Accept: "application/json",
+    },
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`SerpApi error (${response.status}): ${errorText}`);
+  }
+
+  const data = (await response.json()) as {
+    organic_results?: SerpApiOrganicResult[];
+  };
+
+  return (data.organic_results ?? [])
+    .map((hit) => ({
+      title: hit.title?.trim() || "Untitled Source",
+      url: (hit.link ?? "").trim(),
+      content: (hit.snippet ?? "").trim(),
+    }))
+    .filter((item) => item.url.length > 0);
+}
+
 async function searchAndFilterWithGemini(
   apiKey: string,
+  model: string,
   product: string,
   location: string,
-  maxBudget: number | null
+  maxBudget: number | null,
+  snippets: ExternalSearchSnippet[]
 ): Promise<ProductSearchResponse> {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    model
+  )}:generateContent`;
   const budgetNote = maxBudget !== null ? ` Maximum budget: ${maxBudget}.` : "";
 
   const payload = {
@@ -143,7 +208,7 @@ async function searchAndFilterWithGemini(
       parts: [
         {
           text:
-            "You are a product search and filtering assistant. Use Google Search to find current listings or local availability for the requested product and location, filter out irrelevant accessories or out-of-stock noise, and return strictly valid JSON matching the schema.",
+            "You are a product search and filtering assistant. Use ONLY the provided live search snippets to evaluate current listings or local availability for the requested product and location, filter out irrelevant accessories or out-of-stock noise, and return strictly valid JSON matching the schema.",
         },
       ],
     },
@@ -152,12 +217,16 @@ async function searchAndFilterWithGemini(
         role: "user",
         parts: [
           {
-            text: `Find "${product}" in or shipping to "${location}".${budgetNote} Filter out unrelated accessories unless asked and out-of-stock listings.`,
+            text: [
+              `Find "${product}" in or shipping to "${location}".${budgetNote} Filter out unrelated accessories unless asked and out-of-stock listings.`,
+              "",
+              "Live Search Snippets:",
+              JSON.stringify(snippets, null, 2),
+            ].join("\n"),
           },
         ],
       },
     ],
-    // tools: [{ google_search: {} }],
     generationConfig: {
       temperature: 0.2,
       responseMimeType: "application/json",
@@ -222,15 +291,9 @@ async function searchAndFilterWithGemini(
     results?: Array<Partial<FilteredProduct>>;
   };
 
-  const groundingMetadata = candidate?.groundingMetadata;
-  const chunks: any[] = Array.isArray(groundingMetadata?.groundingChunks)
-    ? groundingMetadata.groundingChunks
-    : [];
-
-  const groundingSources = chunks
-    .map((c) => c?.web?.uri)
-    .filter((uri): uri is string => typeof uri === "string" && uri.length > 0);
-
+  const groundingSources = Array.from(
+    new Set(snippets.map((s) => s.url).filter((u) => u.length > 0))
+  );
   const allowedUrls = new Set(groundingSources);
 
   const results: FilteredProduct[] = (parsed.results ?? [])
@@ -274,11 +337,6 @@ async function searchAndFilterWithGemini(
       };
     });
 
-  const searchSuggestionsHTML =
-    typeof groundingMetadata?.searchEntryPoint?.renderedContent === "string"
-      ? groundingMetadata.searchEntryPoint.renderedContent
-      : null;
-
   return {
     summary:
       typeof parsed.summary === "string" && parsed.summary.length > 0
@@ -286,7 +344,7 @@ async function searchAndFilterWithGemini(
         : `Results for ${product} near ${location}.`,
     results,
     groundingSources,
-    searchSuggestionsHTML,
+    searchSuggestionsHTML: null,
   };
 }
 
