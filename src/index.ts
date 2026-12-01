@@ -55,6 +55,8 @@ interface SerpApiOrganicResult {
 
 const DEFAULT_GEMINI_MODEL = "gemini-3.6-flash";
 const CACHE_TTL_SECONDS = 60 * 60 * 6;
+const MAX_SNIPPET_LENGTH = 500;
+const MAX_RESULTS_COUNT = 5;
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -182,12 +184,13 @@ async function fetchWebSearchSnippets(
   };
 
   return (data.organic_results ?? [])
+    .slice(0, MAX_RESULTS_COUNT)
     .map((hit) => ({
       title: hit.title?.trim() || "Untitled Source",
       url: (hit.link ?? "").trim(),
-      content: (hit.snippet ?? "").trim(),
+      content: (hit.snippet ?? "").trim().slice(0, MAX_SNIPPET_LENGTH),
     }))
-    .filter((item) => item.url.length > 0);
+    .filter((item) => item.url.startsWith("https://") || item.url.startsWith("http://"));
 }
 
 async function searchAndFilterWithGemini(
